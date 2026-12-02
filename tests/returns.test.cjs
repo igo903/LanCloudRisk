@@ -89,6 +89,30 @@ test('a negative three-factor score no longer blocks grade B, while grade A and 
  assert.equal(a.orders[0].status,'未成交/跳过');
 });
 
+test('three increasingly positive stock flows raise a C cross to B, but zero or missing never does',()=>{
+ const bars=Array.from({length:62},(_,i)=>({date:date(i),open:10,close:i===60?10.1:10,
+  high:i===60?10.4:10.18,low:i===60?9.9:9.92,vol:1000,
+  netFlow:i===58?1e8:i===59?2e8:i===60?3e8:0,completed:true}));
+ const signal=E.signals(bars).find(s=>s.i===60);
+ assert.equal(signal.grade,'B');assert.equal(signal.flowTrend,'inflow');assert.deepEqual(Array.from(signal.flowTrendValues),[1e8,2e8,3e8]);
+ assert.match(signal.reason,/C级提高为B级/);assert.ok(signal.score>signal.baseScore);
+ for(const replacement of [0,null]){
+  const changed=bars.map((bar,i)=>i===59?{...bar,netFlow:replacement}:bar),plain=E.signals(changed).find(s=>s.i===60);
+  assert.equal(plain.grade,'C');assert.equal(plain.flowTrend,null);
+ }
+});
+
+test('three increasingly negative stock flows let an N3 death form an early strong cry signal',()=>{
+ const prices=[10.3,10.5,10.4,10.2,10,9.8,9.6,9.4];
+ const bars=Array.from({length:80},(_,i)=>{const close=i>=60&&i<68?prices[i-60]:10;return {date:date(i),open:close,
+  close,high:close+.2,low:close-.2,vol:1000,netFlow:i===62?-1e8:i===63?-2e8:i===64?-3e8:0,completed:true}});
+ const signal=E.signals(bars).find(s=>s.i===64);
+ assert.equal(signal.type,'sell');assert.equal(signal.grade,'strong');assert.equal(signal.flowTrend,'outflow');
+ assert.match(signal.reason,/逐日扩大/);assert.ok(signal.score<signal.baseScore);
+ const flat=bars.map((bar,i)=>i===63?{...bar,netFlow:-1e8}:bar);
+ assert.equal(E.signals(flat).some(s=>s.i===64),false);
+});
+
 test('the last confirmed signal is listed through missing, intraday, out-of-range and confirmed next sessions',()=>{
  const bars=boostedBars().slice(0,62),signalDay=date(60),nextDay=date(61);
  const order=r=>r.orders.find(o=>o.signal===signalDay);
@@ -104,6 +128,50 @@ test('the last confirmed signal is listed through missing, intraday, out-of-rang
  assert.equal(order(beyond).date,nextDay);assert.equal(order(beyond).status,'区间外');assert.equal(beyond.fillCount,0);
  const closed=runFixture(bars);
  assert.equal(order(closed).date,nextDay);assert.equal(order(closed).status,'模拟成交');assert.equal(closed.fillCount,1);
+});
+
+test('signal-day intraday average executes on the signal session and refuses missing averages',()=>{
+ const bars=boostedBars().slice(0,62);
+ bars[60]={...bars[60],intradayAverage:9.75};
+ const filled=runFixture(bars,{execution:'vwap'}),order=filled.orders.find(o=>o.signal===date(60));
+ assert.equal(order.date,date(60));assert.equal(order.status,'模拟成交');near(order.price,9.75);
+ const missing=runFixture(bars.map((bar,i)=>i===60?{...bar,intradayAverage:null}:bar),{execution:'vwap'});
+ const skipped=missing.orders.find(o=>o.signal===date(60));
+ assert.equal(skipped.date,date(60));assert.equal(skipped.status,'未成交/跳过');assert.match(skipped.reason,/无法计算分时均价/);
+});
+
+test('a deeply fallen B smile upgrades to A only after two bullish sessions',()=>{
+ const pattern=[9,9.1,9.2,9.3,9.4];
+ const bars=Array.from({length:120+pattern.length},(_,i)=>{const close=i<120?20-i/119*11:pattern[i-120];
+  return {date:date(i),open:close-(i>=118?.12:0),close,high:close+.2,low:close-.2,vol:1000,netFlow:0,completed:true}});
+ const upgraded=E.signals(bars).find(s=>s.upgradedFrom==='B');
+ assert.equal(upgraded.i,122);assert.equal(upgraded.grade,'A');assert.ok(upgraded.upgrade.decline120>40);
+ assert.equal(upgraded.upgrade.priorBullishDays,2);assert.match(upgraded.reason,/B级升级A级/);
+ const broken=bars.map((bar,i)=>i===121?{...bar,open:bar.close+.1}:bar);
+ assert.equal(E.signals(broken).find(s=>s.i===122)?.grade,'B');
+});
+
+test('grade A can compare signal-day open with executable next-session open',()=>{
+ const pattern=[9,9.1,9.2,9.3,9.4];
+ const bars=Array.from({length:120+pattern.length},(_,i)=>{const close=i<120?20-i/119*11:pattern[i-120];
+  return {date:date(i),open:close-(i>=118?.12:0),close,high:close+.2,low:close-.2,vol:1000,netFlow:0,completed:true}});
+ const settings={start:date(122),end:date(124),enhanced:false};
+ const same=runFixture(bars,{...settings,aExecution:'signal_open'}).orders.find(o=>o.signal===date(122));
+ const next=runFixture(bars,{...settings,aExecution:'next_open'}).orders.find(o=>o.signal===date(122));
+ assert.equal(same.grade,'A');assert.equal(same.date,date(122));near(same.price,bars[122].open);
+ assert.match(same.reason,/前视偏差/);assert.equal(next.date,date(123));near(next.price,bars[123].open);
+});
+
+test('the current unfinished bar emits a provisional smile on every refresh without a fill',()=>{
+ const pattern=[9,9.1,9.2];
+ const bars=Array.from({length:123},(_,i)=>{const close=i<120?20-i/119*11:pattern[i-120];
+  return {date:date(i),open:close-(i>=118?.12:0),close,high:close+.2,low:close-.2,vol:1000,netFlow:0,completed:i<122}});
+ const result=runFixture(bars,{start:date(122),end:date(122),enhanced:false});
+ assert.equal(result.provisionalSignals.length,1);assert.equal(result.provisionalSignals[0].provisional,true);
+ assert.equal(result.provisionalSignals[0].grade,'A');assert.equal(result.orders[0].status,'待信号确认');
+ assert.equal(result.orders.filter(order=>order.status==='模拟成交').length,0);
+ const changed=bars.map((bar,i)=>i===122?{...bar,close:8.7,open:8.8,low:8.6}:bar);
+ assert.equal(runFixture(changed,{start:date(122),end:date(122),enhanced:false}).provisionalSignals.length,0);
 });
 
 test('a missing or provisional historical execution bar is never bypassed for a later close',()=>{

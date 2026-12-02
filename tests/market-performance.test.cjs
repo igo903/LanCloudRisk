@@ -24,6 +24,12 @@ test('5 day performance uses six observations and keeps zero and short history d
  near(E.metrics(bars(6)).ret5,5);assert.equal(E.metrics(bars(5)).ret5,null);
  assert.equal(E.metrics(bars(6).map(b=>({...b,close:100}))).ret5,0);
 });
+test('all market and industry return windows require exactly N plus one observations',()=>{
+ for(const n of [3,5,10,20,60,120,220]){
+  near(E.metrics(bars(n+1))['ret'+n],n);
+  assert.equal(E.metrics(bars(n))['ret'+n],null);
+ }
+});
 test('cross-market snapshots validate declared identities before accepting price data',()=>{
  const meta={code:'US.NVDA',symbol:'NVDA',name:'英伟达',market:'US',currency:'USD',type:'stock',watch:true};
  const snap={catalog:[meta],instruments:{'US.NVDA':{source:'Yahoo',as_of:'2025-01-11',adjustment:'provider',bars:bars(6)}}};

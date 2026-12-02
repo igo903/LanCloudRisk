@@ -103,6 +103,25 @@ class SourcePriorityTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     app.ifind_daily('sz159338')
 
+    def test_signal_day_average_falls_back_by_provider_and_keeps_its_source(self):
+        rows = [{'date': f'2026-09-{i + 1:02d}', 'open': 10, 'high': 11, 'low': 9,
+                 'close': 10, 'vol': 100, 'completed': True} for i in range(29)]
+        rows += [{'date': f'2026-10-{i + 1:02d}', 'open': 10, 'high': 11, 'low': 9,
+                  'close': 10, 'vol': 100, 'completed': True} for i in range(31)]
+        rows += [{'date': '2026-11-01', 'open': 10, 'high': 11, 'low': 9,
+                  'close': 10, 'vol': 100, 'completed': True}]
+        eastmoney = [{**row, 'intradayAverage': None} for row in rows]
+        ifind = [{**row, 'intradayAverage': 10.2} for row in rows]
+        with patch.object(app, 'eastmoney_cn_daily', return_value=(eastmoney, 'eastmoney', 'none', '股/份')), \
+             patch.object(app, 'ifind_daily', return_value=(ifind, 'ifind', 'none', '股/份')), \
+             patch.object(app, 'pingan_daily') as pingan:
+            enriched, sources, errors = app.enrich_intraday_averages('sz159338', rows, 'none')
+        self.assertEqual((enriched[-1]['intradayAverage'], enriched[-1]['intradayAverageSource']),
+                         (10.2, '同花顺 iFinD'))
+        self.assertEqual(sources, {'同花顺 iFinD': 61})
+        self.assertEqual(errors, [])
+        pingan.assert_not_called()
+
     def test_short_pingan_history_does_not_shrink_an_existing_research_window(self):
         rows = daily('2026-11-19') + daily('2026-11-20')
         previous = {'as_of': '2026-11-20', 'bars': rows}

@@ -2,7 +2,7 @@ const NAV=[['overview','风险总览','home'],['market','市场与行业','chart
 const E=RiskEngine,byCode=c=>CATALOG.find(a=>a.code===c);
 let uploaded=null,mode='demo';try{const s=localStorage.getItem('risklens-v2-snapshot');if(s)uploaded=E.validateSnapshot(JSON.parse(s));mode=localStorage.getItem('risklens-v2-mode')||'demo'}catch{}
 const state={page:'overview',code:'002281',dimension:0,query:'',filter:'all',market:'bench',metric:'ret20',btTab:'equity',weights:[1,1,1,1,1,1]};
-const bt={capital:1000000,position:50,fee:8,slip:5,lot:100,execution:'open',limit:3,start:'2026-07-27',end:'2026-10-29',enhanced:false,marketGate:false,wyckoff:false};
+const bt={capital:1000000,position:50,fee:8,slip:5,lot:100,execution:'open',aExecution:'next_open',limit:3,start:'2026-07-27',end:'2026-10-29',enhanced:false,marketGate:false,wyckoff:false};
 function syncThemeControl(){const theme=RiskUserState.validTheme(document.documentElement.dataset.theme),select=document.querySelector('#theme-select'),meta=document.querySelector('meta[name="theme-color"]');if(select)select.value=theme;if(meta)meta.setAttribute('content',theme==='polymarket'?'#161f2c':'#087f74')}
 function setWebsiteTheme(value,remember=true){const theme=RiskUserState.validTheme(value);let saved=true;if(remember){try{RiskUserState.saveTheme(theme)}catch{saved=false}}document.documentElement.dataset.theme=theme;render();if(remember)toast((theme==='polymarket'?'已切换 Polymarket 深色':'已切换明亮风格')+(saved?'':'；当前浏览器无法保存偏好'))}
 const data=()=>mode==='local'?(localSnapshot||{data_kind:'local',instruments:{}}):mode==='demo'?E.demo:uploaded||{data_kind:'uploaded',instruments:{}};

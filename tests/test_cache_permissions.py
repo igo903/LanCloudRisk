@@ -118,6 +118,9 @@ class CachePermissions(unittest.TestCase):
         quotes = {app.SYMBOLS[code]: {**record['latest_quote'], 'code': code, 'name': name,
                                    'date': '2026-10-30', 'open': 10, 'high': 11, 'low': 9, 'volume': 100}
                   for code, name, _ in assets}
+        quotes[app.SHANGHAI_INDEX_SYMBOL] = {**record['latest_quote'], 'code': '000001', 'name': '上证指数',
+                                             'date': '2026-10-30', 'open': 3200, 'high': 3210,
+                                             'low': 3190, 'price': 3200, 'volume': 100}
         with patch.object(app, 'ASSETS', assets), patch.object(app, 'SECTOR_ASSETS', []), \
              patch.object(app, 'fetch', return_value=b''), \
              patch.object(app, 'parse_quotes', return_value=quotes), \
@@ -130,6 +133,8 @@ class CachePermissions(unittest.TestCase):
              patch.object(app, 'load_flows', return_value=[]), \
              patch.object(app, 'load_external', return_value=[]), \
              patch.object(app, 'load_geopolitics', return_value={}), \
+             patch.object(app, 'load_main_capital_flow_direction', return_value={}), \
+             patch.object(app, 'load_daily_financial_news', return_value={}), \
              patch.object(app.tempfile, 'NamedTemporaryFile', side_effect=PermissionError(13, 'Permission denied')):
             store = app.DataStore(self.primary)
             store.refresh()

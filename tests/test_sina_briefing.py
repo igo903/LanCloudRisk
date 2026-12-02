@@ -92,11 +92,44 @@ class SinaFallbackTests(unittest.TestCase):
 
 
 class BriefingTests(unittest.TestCase):
+    def test_main_capital_flow_keeps_provider_units_and_actual_coverage(self):
+        payload = {'data': {'todaylines': {'netinflow': '-2.5亿', 'shprice': 3200, 'precloseprice': 3210,
+                    'lines': [{'netinflow': '-1亿', 'shindex': 3200, 'time': '14:59'}]},
+                    'dailystatistics': [{'date': '2026-11-30', 'mainnetinflow': '-2.5亿', 'superlarge': '-1亿',
+                                          'large': '-1.5亿', 'middle': '1亿', 'small': '1.5亿'}],
+                    'stocks': [{'stockname': '光迅科技', 'stockcode': '002281', 'netinflow': '8500万',
+                                'netinrate': '3.2%', 'periodupdownrate': '1.1%'}],
+                    'plates': [{'platename': '通信设备', 'platecode': 'fixture', 'platetype': 1,
+                                'netinflow': '3亿', 'netinrate': '2%'}]}}
+        with patch.object(app, 'json_get', return_value=payload):
+            result = app.load_main_capital_flow_direction()
+        self.assertEqual(result['market']['netinflow'], '-2.5亿')
+        self.assertEqual(result['stocks'][0]['stockcode'], '002281')
+        self.assertEqual(result['plates'][0]['platetype'], 1)
+        self.assertIn('未出现不等于', result['coverage_note'])
+
+    def test_daily_financial_news_is_three_day_deduplicated_and_interpreted(self):
+        rows = [item('美联储利率政策线索', '市场等待政策原文'), item('美联储利率政策线索', '重复标题')]
+        with patch.object(app, 'futu_public_items', return_value=rows):
+            result = app.load_daily_financial_news()
+        self.assertEqual(result['window_days'], 3)
+        for group in result['groups'].values():
+            self.assertEqual(len(group['items']), 1)
+            self.assertEqual(group['items'][0]['topic'], '利率与汇率')
+            self.assertIn('标题与摘要', group['items'][0]['limitation'])
+
+    def test_daily_financial_news_exposes_provider_errors_instead_of_inventing_items(self):
+        with patch.object(app, 'futu_public_items', side_effect=ValueError('HTTP 503')):
+            with self.assertRaisesRegex(ValueError, 'HTTP 503'):
+                app.load_daily_financial_news()
+
     def test_news_research_can_refresh_without_changing_failed_price_snapshot_time(self):
         geo = {'method': 'public-evidence-v2', 'items': [{'kind': 'politics', 'news': [item('新的出口许可线索')]}]}
         with tempfile.TemporaryDirectory() as folder, patch.object(app, 'cache_locations', return_value=[]), \
              patch.object(app, 'load_cn_quotes', side_effect=ConnectionError('all price sources unavailable')), \
-             patch.object(app, 'load_external', return_value=[]), patch.object(app, 'load_geopolitics', return_value=geo):
+             patch.object(app, 'load_external', return_value=[]), patch.object(app, 'load_geopolitics', return_value=geo), \
+             patch.object(app, 'load_main_capital_flow_direction', return_value={}), \
+             patch.object(app, 'load_daily_financial_news', return_value={}):
             store = app.DataStore(Path(folder)/'cache.json')
             old_time = instant(1).isoformat()
             store.snapshot['fetched_at'] = old_time

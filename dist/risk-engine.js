@@ -54,9 +54,9 @@ const RiskModel=(()=>{
  }
  function regionalRisk(external,market){const symbols=market==='US'?['DJI','IXIC','SOX','usSOXX','usQQQ']:['hkHSTECH','A50','CNH'];return aggregate(external.assets.filter(r=>symbols.includes(r.symbol)).map(r=>({...r.model,name:r.name,weight:r.weight})));}
  function domesticRisk(instruments,codes,external,today=day()){
-  const rows=codes.map(code=>({code,model:technical(instruments?.[code]?.bars,'equity',today)}));
-  const local=aggregate(rows.map(r=>({...r.model,name:r.code,weight:1})));
-  return {...aggregate([{...local,name:'六ETF本地风险',weight:70},{...external,name:'外围风险传导',weight:30}]),local,rows};
+  const rows=codes.map(code=>({code,weight:code==='SH.000001'?10:15,model:technical(instruments?.[code]?.bars,'equity',today)}));
+  const local=aggregate(rows.map(r=>({...r.model,name:r.code,weight:r.weight})));
+  return {...aggregate([{...local,name:'上证指数与六ETF本地风险',weight:70},{...external,name:'外围风险传导',weight:30}]),local,rows};
  }
  function watchRisk(instrument,asset,domestic,today=day()){
   const r=instrument||{},f=r.fundamentals||{},etf=asset.type==='etf',price=technical(r.bars,'equity',today),raw=price.parts,qualityDate=f.notice_date||f.period,finFresh=!!f.period&&fresh(qualityDate,220,today),h=r.etf||{},hFresh=fresh(h.period,220,today);

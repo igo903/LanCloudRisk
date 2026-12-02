@@ -34,3 +34,33 @@ test('an empty watchlist and a legacy geopolitical snapshot still render the com
  const html=run('riskOverview()');assert.match(html,/id="risk-watch"/);assert.match(html,/请刷新行情/);
  assert.match(html,/class="risk-watch-grid"><\/div>/);
 });
+
+test('Shanghai Composite appears in risk and market views with every requested interval return',()=>{
+ const {run}=setup();
+ run(`uploaded.shanghai_index={name:'上证指数',source:'测试指数日线',bars:Array.from({length:221},(_,i)=>{const date=new Date(Date.UTC(2026,0,1+i));const close=100+i;return {date:date.toISOString().slice(0,10),open:close,high:close+1,low:close-1,close,vol:1000,completed:true}})}`);
+ assert.equal(run('riskSnapshot().dom.rows.length'),7);
+ assert.deepEqual(Array.from(run('riskSnapshot().dom.rows.map(row=>row.weight)')),[10,15,15,15,15,15,15]);
+ for(const days of [3,5,10,20,60,120,220])assert.ok(Math.abs(run(`E.metrics(domesticBars(SHANGHAI_INDEX)).ret${days}`)-(320/(320-days)-1)*100)<1e-9);
+ run("state.riskLayouts={domestic:'table'}");
+ const table=run('riskDomesticDisplay(riskSnapshot().dom.rows)');
+ assert.match(table,/上证指数/);assert.match(table,/SH\.000001/);assert.match(table,/本地权重10%/);assert.match(table,/本地权重15%/);
+ for(const days of [3,5,10,20,60,120,220])assert.ok(table.includes(`data-risk-sort="domestic-ret${days}"`));
+ run("state.riskLayouts={domestic:'cards'}");
+ const cards=run('riskDomesticDisplay(riskSnapshot().dom.rows)');
+ assert.match(cards,/本地权重 10%/);assert.match(cards,/本地权重 15%/);
+ for(const days of [3,5,10,20,60,120,220])assert.match(cards,new RegExp(days+'日涨跌'));
+ const market=run('marketBenchDisplay()');
+ assert.match(market,/上证指数与六类ETF/);assert.match(market,/data-code="SH\.000001"/);
+ run("state.marketLayout='table'");
+ const marketTable=run('marketBenchmarkTable()');
+ for(const days of [3,5,10,20,60,120,220])assert.ok(marketTable.includes(`data-risk-sort="marketBench-ret${days}"`));
+});
+
+test('each overview layer shows three-day news with source, interpretation and missing state',()=>{
+ const {run}=setup();
+ run(`uploaded.financial_news={method:'daily-financial-news-v1',source:'fixture',fetched_at:'2026-11-30T10:00:00+08:00',groups:{external:{label:'外围风险',items:[{title:'美联储政策线索',published_at:'2026-11-30T09:00:00+08:00',source:'测试新闻',url:'https://example.test/news',topic:'利率与汇率',interpretation:'核对利率预期。',limitation:'仅为线索'}]},domestic:{label:'A股指数风险',items:[]},watch:{label:'自选风险',items:[]}}}`);
+ const html=run('riskOverview()');
+ assert.equal((html.match(/近三日重大财经新闻解读/g)||[]).length,3);
+ assert.match(html,/美联储政策线索/);assert.match(html,/风险传导解读/);assert.match(html,/https:\/\/example\.test\/news/);
+ assert.match(html,/当前暂无近三日可核验的重大财经新闻/);
+});

@@ -163,7 +163,9 @@ class QuoteConnection(unittest.TestCase):
             path = Path(directory) / 'market-cache.json'
             with patch.object(app, 'cache_locations', return_value=[path]), \
                  patch.object(app, 'fetch', side_effect=ConnectionError('连接被拒绝')), \
-                 patch.object(app, 'load_external', return_value=[]), patch.object(app, 'load_geopolitics', return_value={}):
+                 patch.object(app, 'load_external', return_value=[]), patch.object(app, 'load_geopolitics', return_value={}), \
+                 patch.object(app, 'load_main_capital_flow_direction', return_value={}), \
+                 patch.object(app, 'load_daily_financial_news', return_value={}):
                 store = app.DataStore(path)
                 old = store.snapshot
                 store.refresh()
@@ -173,7 +175,9 @@ class QuoteConnection(unittest.TestCase):
         self.assertIs(store.snapshot, old)
         self.assertEqual(list(store.state['quote_sources']['初始报价']), ['腾讯报价', '东方财富报价', '平安证券报价', '同花顺 iFinD 报价', '富途报价', '新浪报价'])
         self.assertIn('未配置', store.state['quote_sources']['初始报价']['同花顺 iFinD 报价'])
-        self.assertEqual([row['provider'] for row in first_run], ['腾讯报价', '东方财富报价', '平安证券报价', '同花顺 iFinD 报价', '富途报价', '新浪报价'])
+        expected = ['腾讯报价', '东方财富报价', '平安证券报价', '同花顺 iFinD 报价', '富途报价', '新浪报价']
+        self.assertEqual([row['provider'] for row in first_run], expected + expected)
+        self.assertEqual([row['stage'] for row in first_run[6:]], ['上证指数独立报价'] * 6)
         self.assertIsNot(store.state['quote_attempts'], first_run)
         self.assertNotIn('quote_attempt_history', store.state)
 
@@ -187,7 +191,9 @@ class QuoteConnection(unittest.TestCase):
                                        'catalog': store.catalog_view(), 'instruments': {'002281': old}})
                 external = {'symbol': 'usQQQ', 'price': 99, 'provider': '东方财富'}
                 with patch.object(app, 'load_cn_quotes', side_effect=ConnectionError('报价连接被拒绝')), \
-                     patch.object(app, 'load_external', return_value=[external]), patch.object(app, 'load_geopolitics', return_value={}):
+                     patch.object(app, 'load_external', return_value=[external]), patch.object(app, 'load_geopolitics', return_value={}), \
+                     patch.object(app, 'load_main_capital_flow_direction', return_value={}), \
+                     patch.object(app, 'load_daily_financial_news', return_value={}):
                     store.refresh()
             self.assertEqual(store.snapshot['instruments']['002281'], old)
             self.assertEqual(store.snapshot['external'][0], external)

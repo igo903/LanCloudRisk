@@ -46,6 +46,9 @@ ASSETS = [
     ('159922', '中证500ETF嘉实', None),
 ]
 SYMBOLS = {c: ('sh' if c.startswith(('5', '6')) else 'sz') + c for c, _, _ in ASSETS}
+SHANGHAI_INDEX_ASSET = ('000001', '上证指数', None)
+SHANGHAI_INDEX_SYMBOL = 'sh000001'
+SYMBOLS[SHANGHAI_INDEX_ASSET[0]] = SHANGHAI_INDEX_SYMBOL
 SECTOR_ASSETS = [('512480', '半导体ETF国联安', None), ('515880', '通信ETF国泰', None)]
 SYMBOLS.update({c: 'sh' + c for c, _, _ in SECTOR_ASSETS})
 SINA = 'https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_=/CN_MarketDataService.getKLineData'
@@ -663,7 +666,9 @@ def pingan_daily(symbol):
     if adjustment not in ('qfq', 'none'):
         raise ValueError('平安证券日线缺少可核验的复权口径或返回后复权数据')
     rows = [{'date': row['date'], **{k: number(row.get(k)) for k in ('open', 'high', 'low', 'close')},
-             'vol': number(row.get('volume')), 'netFlow': None} for row in item.get('bars') or []]
+             'vol': number(row.get('volume')), 'intradayAverage': intraday_average(
+                 row.get('amount') or row.get('turnover'), row.get('volume'), row.get('low'), row.get('high')),
+             'netFlow': None} for row in item.get('bars') or []]
     return rows, PINGAN_KLINE, adjustment, '股/份'
 
 
@@ -1027,7 +1032,7 @@ def ifind_daily(symbol, market='CN'):
     service = ('fund' if fund else 'stock') if market == 'CN' else 'global_stock'
     tool = ('get_fund_market_performance' if fund else 'get_stock_performance') if market == 'CN' else 'global_stock_quotes'
     subject = symbol[2:] + '.' + symbol[:2].upper() if market == 'CN' else ('港股 ' if market=='HK' else '美股 ') + symbol
-    query = f'{subject} 最近640个交易日的每日开盘价、最高价、最低价、收盘价、成交量（股/份），不复权；返回证券代码、交易日期、成交量单位和复权方式的结构化表格，不要净值或累计净值。'
+    query = f'{subject} 最近640个交易日的每日开盘价、最高价、最低价、收盘价、成交量（股/份）和成交额，不复权；返回证券代码、交易日期、成交量单位和复权方式的结构化表格，不要净值或累计净值。'
     result = ifind_tool(service, tool, {'query': query})
     bars, adjustments = {}, set()
     today = quote_day(dt.datetime.now(dt.timezone.utc), 'Asia/Shanghai' if market in ('CN','HK') else 'America/New_York')
@@ -1053,7 +1058,10 @@ def ifind_daily(symbol, market='CN'):
             volume = number(field_value(row, 'volume', '成交量'))
         if any(value is None for value in prices.values()) or volume is None:
             continue
-        bars[day] = {'date': day, **prices, 'vol': volume, 'netFlow': None, 'completed': date < today}
+        amount = number(field_value(row, 'amount', 'turnover', '成交额', '成交金额'))
+        bars[day] = {'date': day, **prices, 'vol': volume,
+                     'intradayAverage': intraday_average(amount, volume, prices['low'], prices['high']),
+                     'netFlow': None, 'completed': date < today}
         adjustments.add(adjustment)
     if not bars or len(adjustments) != 1:
         raise ValueError('同花顺未返回同一标的、同一复权口径和明确股/份单位的 OHLCV 日线')
@@ -1183,8 +1191,11 @@ def eastmoney_daily(secid, timezone, *, cn=False, close_only=False):
             continue
         if None in (o, c, h, l) or (v is None and not close_only) or day>today or min(o,c)<=0 or not 0<l<=min(o,c) or h<max(o,c) or (v is not None and v<0):
             continue
+        volume = v*100 if cn and v is not None else v
+        amount = number(cells[6]) if len(cells)>6 else None
         rows[day] = {'date': day.isoformat(), 'open': o, 'high': h, 'low': l, 'close': c,
-                     'vol': v*100 if cn and v is not None else v, 'netFlow': None, 'completed': day<today}
+                     'vol': volume, 'intradayAverage': intraday_average(amount, volume, l, h),
+                     'netFlow': None, 'completed': day<today}
     if not rows:
         raise ValueError('东方财富未返回经过校验的 OHLCV 日线')
     return [rows[day] for day in sorted(rows)], url
@@ -1375,7 +1386,9 @@ def parse_tencent(raw, symbol):
     if not rows:
         raise ValueError('腾讯未返回未复权day数据')
     return [{'date': r[0], 'open': float(r[1]), 'close': float(r[2]),
-             'high': float(r[3]), 'low': float(r[4]), 'vol': float(r[5]), 'netFlow': None}
+             'high': float(r[3]), 'low': float(r[4]), 'vol': float(r[5]),
+             'intradayAverage': intraday_average(r[6] if len(r)>6 else None, r[5], r[4], r[3]),
+             'netFlow': None}
             for r in rows]
 
 
@@ -1408,6 +1421,65 @@ def clean_bars(rows, listed, quote):
     return output, skipped
 
 
+def enrich_intraday_averages(symbol, bars, adjustment, primary=None):
+    """Fill a signal-day average from independently verified A-share daily turnover.
+
+    Price history keeps its original provider.  Only the derived average is merged,
+    date by date, after the candidate close and average agree with the target bar.
+    """
+    if len(bars) < 61:
+        return bars, {}, []
+    loaders = [
+        ('东方财富', lambda: eastmoney_cn_daily(symbol)),
+        ('同花顺 iFinD', lambda: ifind_daily(symbol)),
+        ('平安证券', lambda: pingan_daily(symbol)),
+    ]
+    seeds = {}
+    if primary:
+        primary_name, primary_rows, primary_adjustment = primary
+        seeds[primary_name] = (primary_rows, '', primary_adjustment, '股/份')
+    errors, used = [], {}
+    targets = {row['date']: row for row in bars}
+    for provider, loader in loaders:
+        if provider != '东方财富' and all(row.get('intradayAverageSource') in
+                                          ('东方财富', '同花顺 iFinD', '平安证券') for row in targets.values()):
+            break
+        started = time.monotonic()
+        try:
+            rows, _, candidate_adjustment, _ = seeds.get(provider) or loader()
+            by_date = {row.get('date'): row for row in rows if isinstance(row, dict)}
+            accepted = 0
+            for day, target in targets.items():
+                candidate = by_date.get(day)
+                if not candidate:
+                    continue
+                average = number(candidate.get('intradayAverage'))
+                close = number(candidate.get('close'))
+                if (average is None or close is None or not target['low'] * .999 <= average <= target['high'] * 1.001
+                        or abs(close / target['close'] - 1) > .005):
+                    continue
+                # The provider priority is the loop order, so an earlier accepted
+                # value is never replaced by a lower-priority source.
+                if target.get('intradayAverageSource') in used:
+                    continue
+                target['intradayAverage'] = average
+                target['intradayAverageSource'] = provider
+                used[provider] = used.get(provider, 0) + 1
+                accepted += 1
+            trace_quote(provider + '分时均价', 'ok' if accepted else 'partial',
+                        f'逐日核验并补齐 {accepted} 根；复权口径 {candidate_adjustment}',
+                        elapsed=round((time.monotonic()-started)*1000))
+        except Exception as exc:
+            errors.append(provider + ': ' + str(exc)[:160])
+            trace_quote(provider + '分时均价', 'skipped' if isinstance(exc, QuoteUnavailable) else 'failed', str(exc),
+                        elapsed=round((time.monotonic()-started)*1000))
+    for target in bars:
+        if number(target.get('intradayAverage')) is not None and not target.get('intradayAverageSource'):
+            target['intradayAverageSource'] = '原日线来源'
+            used['原日线来源'] = used.get('原日线来源', 0) + 1
+    return bars, used, errors
+
+
 def load_asset(asset, quotes, previous=None):
     code, expected, listed = asset
     symbol = SYMBOLS[code]
@@ -1436,6 +1508,11 @@ def load_asset(asset, quotes, previous=None):
             required = min(640, len((previous or {}).get('bars', [])))
             if len(bars) < required:
                 raise ValueError(f'仅返回 {len(bars)} 根日线，少于已有研究样本所需 {required} 根，继续下一来源')
+            primary_average_provider = {'东方财富日线': '东方财富', '同花顺 iFinD日线': '同花顺 iFinD',
+                                        '平安证券日线': '平安证券'}.get(provider)
+            bars, average_sources, average_errors = enrich_intraday_averages(
+                symbol, bars, adjustment,
+                (primary_average_provider, bars, adjustment) if primary_average_provider else None)
             # Tencent native K-line volume has board-specific units. Keep them explicit;
             # only ratios use this field. No absolute share-volume calculations are exposed.
             quote_source = quote.get('source', '腾讯公开行情')
@@ -1447,7 +1524,9 @@ def load_asset(asset, quotes, previous=None):
                           'fundamentals': None, 'fetched_at': now(), 'latest_quote': quote,
                           'volume_unit': unit, 'provider_url': url, 'skipped_rows': skipped,
                           'history_checked_at': now(), 'history_provider': provider.removesuffix('日线').strip(),
-                          'fallback_errors': errors}
+                          'fallback_errors': errors, 'intraday_average_sources': average_sources,
+                          'intraday_average_errors': average_errors,
+                          'intraday_average_coverage': sum(1 for row in bars if number(row.get('intradayAverage')) is not None)}
         except Exception as exc:
             errors.append(provider + ': ' + str(exc)[:160])
             trace_quote(provider, 'skipped' if isinstance(exc, QuoteUnavailable) else 'failed', str(exc),
@@ -1480,7 +1559,10 @@ def patch_quote(record, quote):
         raise ValueError('二次报价早于已取得的行情')
     completed = stamp.hour >= 15 and dt.datetime.now(TZ) >= stamp
     live = {'date': quote['date'], 'open': quote['open'], 'high': quote['high'], 'low': quote['low'],
-            'close': quote['price'], 'vol': quote['volume'], 'netFlow': None, 'completed': completed,
+            'close': quote['price'], 'vol': quote['volume'],
+            'intradayAverage': intraday_average(quote.get('amount'), quote.get('volume'), quote.get('low'), quote.get('high')),
+            'intradayAverageSource': quote.get('source', '实时累计报价'),
+            'netFlow': None, 'completed': completed,
             'observed_at': quote['timestamp'], 'bar_source': quote.get('source', '腾讯公开行情') + '累计报价组装日K'}
     # Only combine homogeneous share/lot units; Sina uses shares. Tencent fallback
     # K-lines on the main board use lots, whereas STAR-board bars already use shares.
@@ -1547,6 +1629,18 @@ def number(value):
         return result if math.isfinite(result) else None
     except (ValueError, TypeError):
         return None
+
+
+def intraday_average(amount, volume, low, high):
+    """Calculate a session VWAP only when the provider's volume unit can be verified."""
+    amount, volume, low, high = map(number, (amount, volume, low, high))
+    if None in (amount, volume, low, high) or amount <= 0 or volume <= 0:
+        return None
+    for unit in (1, 100):
+        value = amount / (volume * unit)
+        if low * .999 <= value <= high * 1.001:
+            return value
+    return None
 
 
 def ratio(a, b):
@@ -1659,6 +1753,41 @@ def load_flows(code):
     if not any(row['netFlow'] is not None and math.isfinite(row['netFlow']) for row in output):
         raise ValueError('新浪未返回有效的大单资金净额，保留已有资金历史')
     return output
+
+
+MAIN_CAPITAL_FLOW_URL = 'https://stq.niuguwang.com/taoquant/CapitalFlows/Index?s=_test&version=6.9.5&packtype=1&night=0'
+
+
+def load_main_capital_flow_direction():
+    """Load the public market/main-flow snapshot without inventing missing rows."""
+    payload = json_get(MAIN_CAPITAL_FLOW_URL)
+    data = payload.get('data') if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        raise ValueError('牛股王主力资金接口未返回 data 对象')
+    today = data.get('todaylines') if isinstance(data.get('todaylines'), dict) else {}
+
+    def pick(row, fields):
+        if not isinstance(row, dict):
+            return None
+        return {key: row.get(key) for key in fields if row.get(key) is not None}
+
+    lines = [pick(row, ('netinflow', 'shindex', 'time')) for row in today.get('lines', [])]
+    daily = [pick(row, ('date', 'mainnetinflow', 'superlarge', 'large', 'middle', 'small'))
+             for row in data.get('dailystatistics', [])]
+    stocks = [pick(row, ('stockname', 'stockcode', 'netinflow', 'netinrate', 'periodupdownrate',
+                         'nowv', 'innercode', 'market')) for row in data.get('stocks', [])]
+    plates = [pick(row, ('platename', 'platecode', 'platetype', 'netinflow', 'netinrate',
+                         'periodupdownrate', 'nowv', 'innercode', 'market')) for row in data.get('plates', [])]
+    lines, daily, stocks, plates = ([row for row in rows if row] for rows in (lines, daily, stocks, plates))
+    current = pick(today, ('netinflow', 'shprice', 'precloseprice')) or {}
+    if not current and not daily and not stocks and not plates:
+        raise ValueError('牛股王主力资金接口当前暂无数据')
+    return {'method': 'main-capital-flow-direction-v1', 'source': '牛股王', 'source_url': MAIN_CAPITAL_FLOW_URL,
+            'fetched_at': now(), 'as_of': str((daily[0] if daily else {}).get('date') or
+                                              (lines[-1] if lines else {}).get('time') or '')[:19] or None,
+            'market': current, 'intraday': lines[-120:], 'daily': daily[:30],
+            'stocks': stocks, 'plates': plates,
+            'coverage_note': '个股仅展示接口实际返回的榜单行；未出现不等于净流入为零。金额字段保留供应商原始单位。'}
 
 
 def load_holdings(code):
@@ -1892,8 +2021,12 @@ def futu_daily(ticker, timezone, *, key=None, days=720, adjusted=True, current=N
             prices = {field: number(item.get(field)) for field in ('open', 'high', 'low', 'close')}
             if start <= day <= today and prices['close'] is not None and prices['close'] > 0:
                 volume = number(item.get('volume'))
+                normalized_volume = volume / scale if scale and volume is not None else None
                 rows[day] = {'date': day.isoformat(), **prices,
-                             'vol': volume / scale if scale and volume is not None else None,
+                             'vol': normalized_volume,
+                             'intradayAverage': intraday_average(
+                                 item.get('turnover') or item.get('turnover_value') or item.get('amount'),
+                                 normalized_volume, prices['low'], prices['high']),
                              'completed': day < today}
         pagination = response.get('pagination') or {}
         if not pagination.get('has_more') or days <= 10:
@@ -2244,6 +2377,60 @@ def futu_public_items(endpoint, keyword, size, max_age):
         output.append({'title': title, 'text': body, 'url': link, 'published_at': instant.isoformat(),
                        'symbol': keyword, 'source': '富途新闻' if news else '富途社区'})
     return sorted(output, key=lambda row: row['published_at'], reverse=True)
+
+
+FINANCIAL_NEWS_SCOPES = {
+    'external': ('外围风险', ('美联储 美股 汇率 国际 财经', '全球 市场 原油 黄金 债券')),
+    'domestic': ('A股指数风险', ('A股 央行 财政 监管 重大财经', '中国 房地产 消费 制造业 金融市场')),
+    'watch': ('自选风险', ('A股 半导体 算力 通信 科技 财经',)),
+}
+
+
+def financial_news_interpretation(row, scope):
+    text = (row.get('title') or '') + ' ' + (row.get('text') or '')
+    if re.search(r'美联储|利率|通胀|就业|美元|国债|汇率', text, re.I):
+        topic, impact = '利率与汇率', '重点核对利率预期、美元与风险资产是否同向变化；标题本身不能证明政策路径。'
+    elif re.search(r'央行|财政|监管|房地产|地产|消费|制造业|PMI', text, re.I):
+        topic, impact = '国内政策与宏观', '可能通过流动性、盈利预期和风险偏好影响A股；需核对政策原文、执行范围与高频数据。'
+    elif re.search(r'半导体|芯片|算力|AI|人工智能|通信|出口|关税|制裁', text, re.I):
+        topic, impact = '科技产业链', '可能影响订单、供应链和估值预期；需用公司公告、收入确认与现金回款验证。'
+    elif re.search(r'原油|黄金|航运|战争|冲突|停火', text, re.I):
+        topic, impact = '大宗与地缘', '可能经成本、通胀与风险偏好传导；需区分短期价格冲击和持续经营影响。'
+    else:
+        topic, impact = '综合财经', '作为近三日事件线索，需结合原文、价格反应与对应经营数据再判断影响。'
+    return {'topic': topic, 'interpretation': impact,
+            'limitation': '新闻标题与摘要为线索，不等于事件已独立核验，也不直接构成风险分。', 'scope': scope}
+
+
+def load_daily_financial_news():
+    """Build a three-day, deduplicated news brief for each Risk Overview layer."""
+    output, all_errors = {}, []
+    for scope, (label, queries) in FINANCIAL_NEWS_SCOPES.items():
+        rows, errors, seen = [], [], []
+        for query in queries:
+            try:
+                candidates = futu_public_items('news_search', query, 15, 3)
+            except QUOTE_READ_ERRORS as exc:
+                errors.append(query + '：' + str(exc)[:160])
+                continue
+            for row in candidates:
+                normalized = re.sub(r'[^\w\u4e00-\u9fff]', '', row.get('title', '')).casefold()
+                if not normalized:
+                    continue
+                grams = {normalized[i:i+3] for i in range(max(1, len(normalized)-2))}
+                if any(grams and old and len(grams & old) / max(1, min(len(grams), len(old))) >= .8 for old in seen):
+                    continue
+                seen.append(grams)
+                rows.append({**row, **financial_news_interpretation(row, scope)})
+        rows.sort(key=lambda item: item['published_at'], reverse=True)
+        output[scope] = {'label': label, 'items': rows[:8], 'errors': errors,
+                         'as_of': rows[0]['published_at'] if rows else None}
+        all_errors.extend(label + ' · ' + error for error in errors)
+    if not any(group['items'] for group in output.values()):
+        raise ValueError('近三日重大财经新闻来源均未返回可用条目' + ('；' + '；'.join(all_errors) if all_errors else ''))
+    return {'method': 'daily-financial-news-v1', 'source': '富途新闻公开检索', 'window_days': 3,
+            'fetched_at': now(), 'groups': output, 'errors': all_errors,
+            'method_note': '按近三日检索、标题去重、主题归类和传导路径生成；未取得的来源保持缺失。'}
 
 
 def news_cue(item, kind):
@@ -3954,7 +4141,7 @@ class DataStore:
         with self.lock:
             if self.state['busy']:
                 return False
-            self.state.update(busy=True, done=0, total=sum(bool(m.get('watch') or m.get('benchmark')) for m in self.catalog.values()),
+            self.state.update(busy=True, done=0, total=1+sum(bool(m.get('watch') or m.get('benchmark')) for m in self.catalog.values()),
                               errors={}, quote_sources={}, successful_quote_sources=[], price_result=None,
                               quote_attempts=[], stage='准备刷新', started_at=now())
         try:
@@ -3987,11 +4174,15 @@ class DataStore:
             active = self.active_metadata()
             cn_active = [m for m in active if m['market'] == 'CN']
             cn_assets = [(m['code'], m['name'], m.get('listed')) for m in cn_active]
-            quote_symbols = [m['provider_symbol'] for m in cn_active] + [SYMBOLS[a[0]] for a in SECTOR_ASSETS]
+            quote_symbols = [m['provider_symbol'] for m in cn_active] + [SYMBOLS[a[0]] for a in SECTOR_ASSETS] + [SHANGHAI_INDEX_SYMBOL]
             quote_minimum = {m['provider_symbol']: {
                 'name': m['name'], 'type': m['type'],
                 'timestamp': previous.get('instruments', {}).get(m['code'], {}).get('latest_quote', {}).get('timestamp'),
             } for m in cn_active}
+            quote_minimum[SHANGHAI_INDEX_SYMBOL] = {
+                'name': SHANGHAI_INDEX_ASSET[1],
+                'timestamp': previous.get('shanghai_index', {}).get('latest_quote', {}).get('timestamp'),
+            }
             quote_sources['初始报价'] = {}
             try:
                 quotes = read_quotes('初始报价', 'A 股', load_cn_quotes, quote_symbols,
@@ -3999,12 +4190,28 @@ class DataStore:
             except OSError as exc:
                 errors['A股初始报价'] = str(exc)
                 quotes = {}
+            # The index must not disappear merely because a multi-symbol provider omitted it.
+            # Retry it as a single, identity-checked symbol through the same source priority.
+            if SHANGHAI_INDEX_SYMBOL not in quotes:
+                quote_sources['上证指数独立报价'] = {}
+                try:
+                    index_quotes = read_quotes('上证指数独立报价', 'SH.000001', load_cn_quotes,
+                                               [SHANGHAI_INDEX_SYMBOL],
+                                               issues=quote_sources['上证指数独立报价'],
+                                               minimum={SHANGHAI_INDEX_SYMBOL: quote_minimum[SHANGHAI_INDEX_SYMBOL]})
+                    quotes.update(index_quotes)
+                except OSError as exc:
+                    errors['上证指数独立报价'] = str(exc)[:400]
             with self.lock:
-                self.state.update(errors=dict(errors), quote_sources={'初始报价': dict(quote_sources['初始报价'])})
+                self.state.update(errors=dict(errors), quote_sources={phase: dict(issues) for phase, issues in quote_sources.items()})
+            shanghai_index = None
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 futures = {pool.submit(read_quotes, 'A 股日线', a[0], load_asset, a, quotes,
                                        previous.get('instruments', {}).get(a[0])): a[0]
                            for a in cn_assets} if quotes else {}
+                if quotes.get(SHANGHAI_INDEX_SYMBOL):
+                    futures[pool.submit(read_quotes, 'A 股指数日线', 'SH.000001', load_asset,
+                                        SHANGHAI_INDEX_ASSET, quotes, previous.get('shanghai_index'))] = 'SH.000001'
                 futures.update({pool.submit(read_quotes, '自选日线', m['code'], load_international_asset, m,
                                             previous.get('instruments', {}).get(m['code'])): m['code']
                                 for m in active if m['market'] != 'CN'})
@@ -4012,18 +4219,26 @@ class DataStore:
                     code = futures[future]
                     try:
                         key, record = future.result()
-                        instruments[key] = record
+                        if code == 'SH.000001':
+                            shanghai_index = record
+                        else:
+                            instruments[key] = record
                     except Exception as exc:
                         errors[code] = str(exc)[:400]
-                        old = previous.get('instruments', {}).get(code, {})
-                        quote = quotes.get(SYMBOLS.get(code))
-                        if (old.get('bars') and quote and quote.get('name') == self.catalog[code]['name']
+                        old = previous.get('shanghai_index', {}) if code == 'SH.000001' else previous.get('instruments', {}).get(code, {})
+                        quote = quotes.get(SHANGHAI_INDEX_SYMBOL if code == 'SH.000001' else SYMBOLS.get(code))
+                        expected_name = SHANGHAI_INDEX_ASSET[1] if code == 'SH.000001' else self.catalog[code]['name']
+                        if (old.get('bars') and quote and quote.get('name') == expected_name
                                 and quote['timestamp'] > (old.get('latest_quote', {}).get('timestamp') or '')
                                 and quote['date'] >= old.get('as_of', '')):
-                            quote_only[code] = {**old, 'latest_quote': {**quote, 'quote_only': True},
-                                                'live_error': errors[code]}
+                            retained = {**old, 'latest_quote': {**quote, 'quote_only': True}, 'live_error': errors[code]}
+                            if code == 'SH.000001':
+                                shanghai_index = retained
+                            else:
+                                quote_only[code] = retained
                     with self.lock:
                         self.state['done'] += 1
+            shanghai_index = shanghai_index or previous.get('shanghai_index')
             reference = instruments.get('510300') or next((instruments[a[0]] for a in cn_assets if a[0] in instruments), None)
             reference_day = max((q['date'] for q in quotes.values()), default=dt.datetime.now(TZ).date().isoformat())
             target = max((b['date'] for b in (reference or {}).get('bars', []) if b['date'] < reference_day), default=None)
@@ -4031,6 +4246,8 @@ class DataStore:
             for code, record in instruments.items():
                 if target and self.catalog[code]['market'] == 'CN':
                     verify_previous(record, previous.get('instruments', {}).get(code), target)
+            if target and shanghai_index:
+                verify_previous(shanghai_index, previous.get('shanghai_index'), target)
             with self.lock:
                 self.state['stage'] = '更新当天实时日K'
             fresh_quotes, live_error = {}, None
@@ -4063,6 +4280,17 @@ class DataStore:
                 for key in ['fundamentals', 'financial_history', 'announcements', 'etf', 'nav', 'flows', 'etf_flow', 'research_errors', 'research_fetched_at', 'research_evidence']:
                     if key in old:
                         record[key] = old[key]
+            if shanghai_index:
+                index_quote = fresh_quotes.get(SHANGHAI_INDEX_SYMBOL)
+                try:
+                    if live_error:
+                        raise ConnectionError(live_error)
+                    if not index_quote:
+                        raise ValueError('全部报价源均未返回上证指数有效报价，详见行情源尝试')
+                    patch_quote(shanghai_index, index_quote)
+                except Exception as exc:
+                    retain_valid_history(shanghai_index, exc, index_quote)
+                    errors['SH.000001:live'] = str(exc)[:200]
             # Publish a detached price snapshot before slower research requests finish.
             # Charts can update immediately while all research keeps its own timestamps.
             price_records = {**instruments, **quote_only}
@@ -4070,7 +4298,11 @@ class DataStore:
                 interim = {'schema_version': 4, 'data_kind': 'local', 'as_of': max(r['as_of'] for r in price_records.values()),
                            'closed_as_of': min(r.get('closed_as_of') or r['as_of'] for r in price_records.values()),
                            'previous_session': previous_session, 'fetched_at': now(), 'instruments': price_records, 'catalog': self.catalog_view(),
-                           'external': previous.get('external', []), 'geopolitics': previous.get('geopolitics', {}), 'sectors': previous.get('sectors', []), 'errors': errors}
+                           'shanghai_index': shanghai_index, 'external': previous.get('external', []),
+                           'geopolitics': previous.get('geopolitics', {}),
+                           'capital_flow_direction': previous.get('capital_flow_direction', {}),
+                           'financial_news': previous.get('financial_news', {}),
+                           'sectors': previous.get('sectors', []), 'errors': errors}
                 self.commit_snapshot(json.loads(json.dumps(interim)))
                 prices_published = True
                 successful_sources.update(QUOTE_PROVIDER_NAMES.get(quote.get('source'))
@@ -4185,6 +4417,29 @@ class DataStore:
             except Exception as exc:
                 geopolitics = {**previous.get('geopolitics', {}), 'error': str(exc)[:180]}
                 errors['geopolitics'] = str(exc)[:180]
+            try:
+                capital_flow_direction = load_main_capital_flow_direction()
+            except Exception as exc:
+                capital_flow_direction = {**previous.get('capital_flow_direction', {}),
+                                          'error': str(exc)[:180], 'retained': bool(previous.get('capital_flow_direction'))}
+                errors['主力资金方向'] = str(exc)[:180]
+            flow_by_code = {}
+            for row in capital_flow_direction.get('stocks', []):
+                match = re.search(r'\d{6}', str(row.get('stockcode') or row.get('innercode') or ''))
+                if match:
+                    flow_by_code[match.group()] = row
+            for meta in active:
+                if meta['market'] == 'CN' and meta['type'] == 'stock' and meta['code'] in instruments:
+                    instruments[meta['code']]['main_capital_flow'] = flow_by_code.get(meta['code']) or {
+                        'status': 'not_returned',
+                        'reason': '本次接口未返回该股榜单行，不等于净流入为零',
+                        'as_of': capital_flow_direction.get('as_of')}
+            try:
+                financial_news = load_daily_financial_news()
+            except Exception as exc:
+                financial_news = {**previous.get('financial_news', {}),
+                                  'error': str(exc)[:180], 'retained': bool(previous.get('financial_news'))}
+                errors['近三日财经新闻'] = str(exc)[:180]
             sectors = {s['code']: s for s in previous.get('sectors', [])}
             for a in SECTOR_ASSETS if fresh_quotes else []:
                 try:
@@ -4199,24 +4454,30 @@ class DataStore:
             snapshot = {'schema_version': 4, 'data_kind': 'local',
                         'as_of': max((r['as_of'] for r in instruments.values()), default=None),
                         'closed_as_of': min((r.get('closed_as_of') or r['as_of'] for r in instruments.values()), default=None),
-                        'fetched_at': now(), 'previous_session': previous_session, 'external': external, 'geopolitics': geopolitics, 'sectors': list(sectors.values()),
+                        'fetched_at': now(), 'previous_session': previous_session, 'shanghai_index': shanghai_index,
+                        'external': external, 'geopolitics': geopolitics,
+                        'capital_flow_direction': capital_flow_direction, 'financial_news': financial_news,
+                        'sectors': list(sectors.values()),
                         'instruments': price_records, 'catalog': self.catalog_view(), 'errors': errors}
             # Keep the previous snapshot timestamp when no price observations were retrieved.
             if price_records or has_external_update:
                 self.commit_snapshot(snapshot)
                 prices_published = True
-            elif geopolitics.get('method') == 'public-evidence-v2' and any(
+            elif ((geopolitics.get('method') == 'public-evidence-v2' and any(
                     row.get('news') or row.get('community', {}).get('post_count') or row.get('gap', {}).get('items')
-                    for row in geopolitics.get('items', [])):
+                    for row in geopolitics.get('items', []))) or financial_news.get('method') == 'daily-financial-news-v1'
+                    or capital_flow_direction.get('method') == 'main-capital-flow-direction-v1'):
                 # News research can refresh independently. Preserve the price snapshot's original time.
-                self.commit_snapshot({**previous, 'geopolitics': geopolitics, 'catalog': self.catalog_view()})
+                self.commit_snapshot({**previous, 'geopolitics': geopolitics,
+                                      'capital_flow_direction': capital_flow_direction,
+                                      'financial_news': financial_news, 'catalog': self.catalog_view()})
         except Exception as exc:
             errors['刷新任务'] = f'{type(exc).__name__}：{str(exc)[:380]}'
         finally:
             with self.lock:
                 if not prices_published and not errors:
                     errors['刷新任务'] = '各行情源未返回可发布的价格'
-                price_errors = any(key != 'geopolitics' for key in errors)
+                price_errors = any(key not in ('geopolitics', '主力资金方向', '近三日财经新闻') for key in errors)
                 result = ('partial' if price_errors else 'ok') if prices_published else 'failed'
                 finished_at = now()
                 self.state.update(busy=False, stage='完成', errors=errors, quote_sources=quote_sources,
@@ -4638,7 +4899,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send({'error': str(exc)[:250]}, status=502)
         if path == '/api/status':
             with self.server.store.lock:
-                result = {**self.server.store.state, 'coverage': len(self.server.store.snapshot['instruments']), 'total': sum(bool(m.get('watch') or m.get('benchmark')) for m in self.server.store.catalog.values()),
+                index_ready = bool(self.server.store.snapshot.get('shanghai_index', {}).get('bars'))
+                result = {**self.server.store.state, 'coverage': len(self.server.store.snapshot['instruments']) + int(index_ready),
+                          'total': 1 + sum(bool(m.get('watch') or m.get('benchmark')) for m in self.server.store.catalog.values()),
                           'as_of': self.server.store.snapshot.get('as_of'),
                           'closed_as_of': self.server.store.snapshot.get('closed_as_of'),
                           'fetched_at': self.server.store.snapshot.get('fetched_at'), 'environment': 'local-server', 'data_revision': self.server.store.data_revision, 'watchlist_revision': self.server.store.watchlist_revision, 'asset_jobs': dict(self.server.store.asset_jobs), 'research_jobs': dict(self.server.store.research_jobs)}

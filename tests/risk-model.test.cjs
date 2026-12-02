@@ -66,3 +66,10 @@ test('US and HK watch risk parents use their own regional assets',()=>{
  const g=R.globalRisk([{symbol:'usQQQ',kind:'equity',history:history()}],{},today);
  assert.ok(R.regionalRisk(g,'US').coverage>0);assert.equal(R.regionalRisk(g,'HK').score,null);
 });
+test('Shanghai Composite has a lower local risk weight than each benchmark ETF',()=>{
+ const codes=['SH.000001','510300','159338','510500','512100','159915','588080'];
+ const instruments=Object.fromEntries(codes.map(code=>[code,{bars:history()}]));
+ const model=R.domesticRisk(instruments,codes,R.aggregate([]),today);
+ assert.deepEqual(model.rows.map(row=>row.weight),[10,15,15,15,15,15,15]);
+ assert.equal(model.local.parts.reduce((sum,row)=>sum+row.weight,0),100);
+});
